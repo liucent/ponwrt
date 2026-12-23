@@ -1,0 +1,204 @@
+name: Release PonWrt (Vantage)
+run-name: Release PonWrt Vantage ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        type: string
+      prerelease:
+        description: Mark as prerelease
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-vantage-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }} (Vantage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - an7581
+          - an7583
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-airoha-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            ponwrt-dl-airoha-
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Fetch latest luci-theme-vantage
+        id: vantage
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/vantage-src
+          tag=$(curl -fsSL https://api.github.com/repos/anothaDev/luci-theme-vantage/releases/latest | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+          test -n "$tag"
+          git clone --depth=1 --branch "$tag" https://github.com/anothaDev/luci-theme-vantage.git /tmp/vantage-src
+          ln -sfn /tmp/vantage-src/luci-theme-vantage package/luci-theme-vantage
+          ln -sfn /tmp/vantage-src/luci-app-vantage package/luci-app-vantage
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Load repository signing key
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          fi
+
+      - name: Configure ${{ matrix.target }}
+        run: |
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          cat <<'EOF' >> .config.ci
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-app-passwall=y
+          EOF
+          ./scripts/kconfig.pl + + \
+            "configs/${{ matrix.target }}.config" \
+            configs/release.config .config.ci > .config
+          make defconfig
+          python3 - <<'PY'
+          import re
+          path = ".config"
+          with open(path, "r", encoding="utf-8") as f:
+              lines = f.readlines()
+          out = []
+          for line in lines:
+              m = re.match(r'^CONFIG_PACKAGE_(luci-theme-[^=]+)=[ym]$', line.strip())
+              if m and m.group(1) != "luci-theme-vantage":
+                  out.append(f"# CONFIG_PACKAGE_{m.group(1)} is not set\n")
+              else:
+                  out.append(line)
+          out.append("CONFIG_PACKAGE_luci-theme-vantage=y\n")
+          out.append("CONFIG_PACKAGE_luci-app-vantage=y\n")
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(out)
+          PY
+          make defconfig
+          mkdir -p files/etc/uci-defaults
+          cat <<'EOF' > files/etc/uci-defaults/99-vantage-theme
+          #!/bin/sh
+          if [ -d /www/luci-static/vantage ]; then
+            uci set luci.main.mediaurlbase='/luci-static/vantage'
+            uci set luci.themes.Vantage='/luci-static/vantage'
+            uci commit luci
+          fi
+          rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/*
+          exit 0
+          EOF
+          chmod 755 files/etc/uci-defaults/99-vantage-theme
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ponwrt-ccache-${{ matrix.target }}-${{ github.sha }}
+          restore-keys: |
+            ponwrt-ccache-${{ matrix.target }}-
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build ${{ matrix.target }}
+        run: make -j"$(nproc)"
+
+      - name: Pack ${{ matrix.target }}
+        run: |
+          mkdir release
+          tar --zstd -cf "release/ponwrt-${{ matrix.target }}-vantage-${{ steps.vantage.outputs.tag }}.tar.zst" \
+            -C bin/targets/airoha "${{ matrix.target }}"
+
+      - name: Upload ${{ matrix.target }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-${{ matrix.target }}-vantage-${{ steps.vantage.outputs.tag }}
+          path: release/*.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create release (Vantage)
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ponwrt-*-vantage-*
+          path: release
+          merge-multiple: true
+
+      - name: Create checksums
+        working-directory: release
+        run: sha256sum *.tar.zst > sha256sums
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          args=(
+            "$RELEASE_TAG"
+            release/*.tar.zst
+            release/sha256sums
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "PonWrt $RELEASE_TAG (Vantage)"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
